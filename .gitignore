@@ -1,0 +1,5 @@
+tgaoc_runs/
+tgaoc_smoke/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
