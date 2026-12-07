@@ -24,7 +24,7 @@ from tg_aoc import build_config, run_tag  # noqa: E402
 
 pd.set_option("display.width", 250, "display.max_columns", 40, "display.max_colwidth", 60)
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "tgaoc_runs")
-DET_KEYS = ["acc", "pre", "rec", "f1", "macro_f1", "fpr", "ece"]
+DET_KEYS = ["acc", "pre", "rec", "f1", "macro_f1", "fpr", "ece", "auroc", "auprc", "auroc_normal_score", "auprc_normal_score"]
 
 
 def load_runs() -> dict:

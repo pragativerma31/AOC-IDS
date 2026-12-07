@@ -95,3 +95,99 @@ yb = np.r_[np.zeros(900), np.ones(100)].astype(int)
 bb = T.make_batches(yb, 128, True, rng); print('balanced batches:', len(bb), 'first batch class-1 share', yb[bb[0]].mean())
 cfgp = T.build_config(['--dataset', 'unsw', '--preset', 'baseline']); print('baseline preset unsw:', cfgp.epoch0, cfgp.epoch1, cfgp.flip, cfgp.head, cfgp.gate, cfgp.relabel)
 cfgt = T.build_config(['--preset', 'tgaoc', '--no_relabel', '--gate', 'all']); print('ablation cfg:', cfgt.gate, cfgt.relabel, cfgt.weighted)
+
+# 7) per-class (density) nonconformity scores in the conformal triage
+print('\n--- per-class nonconformity scores ---')
+# posterior input still gives the old scores exactly
+pp = rng.uniform(0.01, 0.99, 50)
+print('posterior path unchanged:', bool(np.allclose(T._as_scores(pp), np.c_[-np.log(1 - pp), -np.log(pp)])))
+# synthetic class-specific scores: a_c small for class c, large for the other; "novel" = large for both
+def scores_for(y, novel=False):
+    a0 = np.where(y == 0, rng.normal(0, 1, len(y)), rng.normal(4, 1, len(y)))
+    a1 = np.where(y == 1, rng.normal(0, 1, len(y)), rng.normal(4, 1, len(y)))
+    if novel:
+        a0, a1 = rng.normal(6, 1, len(y)), rng.normal(6, 1, len(y))
+    return np.c_[a0, a1]
+y_c = rng.integers(0, 2, 4000); S_c = scores_for(y_c)
+tri2 = T.ConformalTriage(0.05).calibrate(S_c, y_c)
+y_t = rng.integers(0, 2, 20000); S_t = scores_for(y_t)
+q0, q1 = tri2.pvalues(S_t)
+for cc in (0, 1):
+    pv = q0 if cc == 0 else q1
+    print(f'class {cc}: P(true label excluded) = {(pv[y_t == cc] <= 0.05).mean():.4f} (bound 0.05)')
+wc2 = rng.uniform(0.2, 3, 4000); wt2 = rng.uniform(0.2, 3, 30)
+_, q1w = tri2.pvalues(S_t[:30], wt2, wc2)
+m1 = y_c == 1
+bf2 = np.array([(wc2[m1][S_c[m1, 1] >= a].sum() + w) / (wc2[m1].sum() + w) for a, w in zip(S_t[:30, 1], wt2)])
+print('2-D weighted p-value max abs diff vs brute force:', np.abs(bf2 - q1w).max())
+stn, _, _ = tri2.decide(*tri2.pvalues(scores_for(np.zeros(2000, int), novel=True)))
+print('novel points (far from both classes) -> REVIEW share: %.3f' % (stn == T.REVIEW).mean())
+
+# DensityHead.class_scores on synthetic embeddings: known normals, known attacks, and an unseen cluster
+h3 = T.DensityHead(cfg, 0).fit(emb_n, emb_f, yf, emb_attack=T.subset_emb(emb_f, yf == 1))
+emb_c3, y_c3 = make(1500, 1500)
+tri3 = T.ConformalTriage(0.05).calibrate(h3.class_scores(emb_c3), y_c3)
+st3, lab3, _ = tri3.decide(*tri3.pvalues(h3.class_scores(emb_t)))
+acc3 = st3 == T.ACCEPT
+print('density scores: accept %.3f | accepted-label precision %.4f | REVIEW share %.3f'
+      % (acc3.mean(), (lab3[acc3] == yt[acc3]).mean(), (st3 == T.REVIEW).mean()))
+nov_c = rng.normal(size=dim); nov_c /= np.linalg.norm(nov_c)
+nov = sph(nov_c, 1000, 0.15); emb_nov = dict(en=nov, de=nov + rng.normal(0, 0.02, nov.shape), rec=rng.lognormal(-4, 0.5, len(nov)) * 1.5)
+stn3, _, _ = tri3.decide(*tri3.pvalues(h3.class_scores(emb_nov)))
+tri3p = T.ConformalTriage(0.05).calibrate(h3.decide(emb_c3)[1], y_c3)
+stp3, _, _ = tri3p.decide(*tri3p.pvalues(h3.decide(emb_nov)[1]))
+print('unseen cluster -> REVIEW share: density scores %.3f | posterior scores %.3f (ACCEPT %.3f)'
+      % ((stn3 == T.REVIEW).mean(), (stp3 == T.REVIEW).mean(), (stp3 == T.ACCEPT).mean()))
+try:
+    T.DensityHead(cfg, 0).fit(emb_n, emb_f, yf).class_scores(emb_t); print('class_scores without attack density: no error (BAD)')
+except RuntimeError:
+    print('class_scores without attack density raises: True')
+
+# 8) drift weights fitted on the newest chunk, applied to the re-triaged pool
+print('\n--- drift weights: target = newest chunk ---')
+pool_old = rng.normal(size=(20000, 16)); chunk_new = rng.normal(0.6, 1, size=(2000, 16))
+pool = np.vstack([pool_old, chunk_new])
+wr_bad, _ = mon.ratio(R, pool)                         # old behaviour: target = whole pool
+wr_ok, wq_ok = mon.ratio(R, chunk_new, query=pool)     # fixed: target = newest chunk
+ess = lambda w: w.sum() ** 2 / (w ** 2).sum()
+print('ESS of calibration weights (n=%d): target=whole pool %.0f | target=newest chunk %.0f'
+      % (len(R), ess(wr_bad), ess(wr_ok)))
+print('query weights: old-pool mean %.2f, new-chunk mean %.2f (new-chunk-like points should weigh more)'
+      % (wq_ok[:20000].mean(), wq_ok[20000:].mean()))
+wr_n, wq_n = mon.ratio(R, rng.normal(size=(2000, 16)), query=pool_old)
+print('no shift: calibration ESS %.0f of %d, query weight mean %.2f (~1)' % (ess(wr_n), len(R), wq_n.mean()))
+cfgs = T.build_config(['--preset', 'tgaoc']); cfgb = T.build_config(['--preset', 'baseline'])
+cfgg = T.build_config(['--preset', 'tgaoc', '--head', 'gauss2'])
+print('score switch: tgaoc', cfgs.score, '| baseline', cfgb.score, '| tgaoc+gauss2 falls back to', cfgg.score,
+      '| tag', T.run_tag(cfgs).split('_')[-1])
+
+# 9) admitting REVIEW as attacks; one-class alarm false-alarm rate; flags
+print('\n--- admit REVIEW / one-class alarm ---')
+y_mix = np.r_[np.zeros(3000, int), np.ones(3000, int), np.full(2000, 1)]      # last 2000 = novel attacks
+S_mix = np.vstack([scores_for(np.zeros(3000, int)), scores_for(np.ones(3000, int)),
+                   scores_for(np.zeros(2000, int), novel=True)])
+pm0, pm1 = tri2.pvalues(S_mix)
+st_a, adm_a, lab_a, w_a = tri2.admission(pm0, pm1, admit_review=False)
+st_b, adm_b, lab_b, w_b = tri2.admission(pm0, pm1, admit_review=True)
+nov = slice(6000, 8000)
+print('novel attacks admitted: without %.3f | with admit_review %.3f (labeled attack: %.3f)'
+      % (adm_a[nov].mean(), adm_b[nov].mean(), (lab_b[nov][adm_b[nov]] == 1).mean()))
+print('ACCEPT decisions unchanged by admit_review:', bool(np.array_equal(adm_a, adm_b & (st_b == T.ACCEPT))))
+nrm = slice(0, 3000)
+print('normals admitted as attack (bound eps=0.05): %.4f' % ((adm_b[nrm]) & (lab_b[nrm] == 1)).mean())
+print('REVIEW weights in [0, 1]:', bool(((w_b[st_b == T.REVIEW] >= 0) & (w_b[st_b == T.REVIEW] <= 1)).all()))
+# one-class alarm = normal class excluded: false-alarm rate on fresh normals ~ eps
+alarm_fa = (tri2.pvalues(scores_for(np.zeros(20000, int)))[0] <= 0.05).mean()
+alarm_novel = (tri2.pvalues(scores_for(np.zeros(2000, int), novel=True))[0] <= 0.05).mean()
+print('one-class alarm: false-alarm rate on normals %.4f (target <= 0.05) | detection of novel attacks %.3f'
+      % (alarm_fa, alarm_novel))
+cfg_d = T.build_config(['--preset', 'tgaoc'])
+print('tgaoc defaults: alarm', cfg_d.alarm, '| normal_fit', cfg_d.normal_fit, '| admit_review', cfg_d.admit_review,
+      '| score', cfg_d.score)
+try:
+    T.build_config(['--preset', 'baseline', '--alarm', 'oneclass']); print('oneclass without density: no error (BAD)')
+except SystemExit:
+    print('oneclass alarm without density scores refused: True')
+print('flip gate disables admit_review:', not T.build_config(['--preset', 'tgaoc', '--gate', 'flip']).admit_review)
+m_ = T.detection_metrics(np.r_[0, 0, 1, 1], np.r_[0, 1, 1, 1], np.r_[.1, .6, .7, .9], s_normal=np.r_[1., 3., 2., 4.])
+print('metrics include auroc/auprc:', round(m_['auroc'], 3), round(m_['auprc'], 3), round(m_['auroc_normal_score'], 3))

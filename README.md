@@ -40,6 +40,27 @@ logic that turns embeddings into alarms and training labels:
 
 `--preset baseline` reproduces the AOC-IDS decision logic in the same harness, so comparisons are like for like.
 
+Conformal triage scores (`--score`, default `density` in `--preset tgaoc`):
+- `density`: each class gets its own nonconformity score. "Normal" uses the normal-class density and "attack" uses an
+  attack-class density, both fit on trusted samples. Each class is calibrated on its own score, so the p-values stay
+  valid, and REVIEW (neither class fits) means far from both classes, i.e. novel.
+- `posterior`: the original single score, `-log p(c|x)` from the fused posterior. Use it for the ablation.
+
+Alarm and admission (defaults in `--preset tgaoc`):
+- `--alarm oneclass`: raise an alarm when the normal class is excluded (normal-class p-value ≤ ε against held-out
+  normals). The supervised fusion is not part of the alarm. Other options: `conformal` (posterior OR normal excluded)
+  and `posterior` (fused posterior ≥ 0.5).
+- `--normal_fit seed`: fit the normal density on seed normals only, so attacks wrongly accepted as normal cannot widen
+  it. `accepted` also adds the accepted normals.
+- `--admit_review`: train on REVIEW samples as attacks. Their normal p-value is ≤ ε, so a normal sample is mislabeled
+  as an attack with probability ≤ ε. Turn it off with `--no_admit_review`.
+- Results also report AUROC/AUPRC of the posterior (`auroc`, `auprc`) and of the normal-class score
+  (`auroc_normal_score`, `auprc_normal_score`).
+
+The density-ratio weights for weighted conformal are fitted against the newest chunk, which is the current target
+distribution, and applied to every re-triaged pool sample. Fitting them against the whole pool kept them close to 1,
+so the weighting never reacted to drift.
+
 ```bash
 python tests/test_components.py                                          # numpy/sklearn component tests (no torch needed)
 python tg_aoc.py --dataset nsl --preset tgaoc --seeds 1 --max_chunks 3   # smoke test

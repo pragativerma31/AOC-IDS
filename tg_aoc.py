@@ -49,8 +49,8 @@ import numpy as np
 import pandas as pd
 import scipy.optimize as sopt
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import (accuracy_score, f1_score, precision_score,
-                             recall_score, roc_auc_score)
+from sklearn.metrics import (accuracy_score, average_precision_score, f1_score,
+                             precision_score, recall_score, roc_auc_score)
 from sklearn.mixture import GaussianMixture
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import StandardScaler
@@ -72,10 +72,12 @@ except ImportError:  # lets the numpy-only components be imported and tested wit
 PRESETS = {
     # Reproduces AOC-IDS decision logic inside this harness (for apples-to-apples comparison, esp. P2).
     "baseline": dict(preproc="perfile", head="gauss2", gate="flip", relabel=False, recon=False,
-                     faithful_crc=True, balanced=False, weighted=False, alarm="posterior"),
+                     faithful_crc=True, balanced=False, weighted=False, alarm="posterior",
+                     score="posterior", normal_fit="accepted", admit_review=False),
     # Full TG-AOC.
     "tgaoc": dict(preproc="seed_log", head="density", gate="conformal", relabel=True, recon=True,
-                  faithful_crc=False, balanced=True, weighted=True, alarm="posterior"),
+                  faithful_crc=False, balanced=True, weighted=True, alarm="oneclass",
+                  score="density", normal_fit="seed", admit_review=True),
 }
 
 DATASET_DEFAULTS = {
@@ -104,7 +106,10 @@ class Config:
     faithful_crc: bool = False    # True = original code's diagonal handling
     balanced: bool = True
     weighted: bool = True         # weighted (covariate-shift) conformal
-    alarm: str = "posterior"      # posterior | conformal
+    alarm: str = "posterior"      # posterior | conformal (posterior OR normal excluded) | oneclass
+    score: str = "density"        # conformal nonconformity: density (per-class densities) | posterior
+    normal_fit: str = "accepted"  # normal density fit on: accepted (seed + accepted normals) | seed (seed only)
+    admit_review: bool = False    # train on REVIEW samples as attacks (their normal p-value is <= eps)
     # baseline training settings (kept identical to the paper; not tuned here)
     epoch0: int = 4
     epoch1: int = 1
@@ -292,14 +297,19 @@ def make_batches(y: np.ndarray, bs: int, balanced: bool, rng: np.random.Generato
 
 
 def train_epochs(model, opt, crc, X_t, y: np.ndarray, w: np.ndarray, epochs: int, cfg: Config,
-                 rng: np.random.Generator) -> None:
+                 rng: np.random.Generator, label: str = "") -> None:
+    """label: if given, progress is printed about every 10% of the epochs (used for long trainings,
+    e.g. the 300 initial epochs on UNSW, which otherwise run for minutes without output)."""
     if epochs <= 0:
         return
     model.train()
     dev = X_t.device
     y_t = torch.as_tensor(y, device=dev, dtype=torch.long)
     w_t = torch.as_tensor(w, device=dev, dtype=torch.float32)
-    for _ in range(epochs):
+    log_every = max(1, epochs // 10)
+    t0 = time.time()
+    loss_sum, n_steps = torch.zeros((), device=dev), 0
+    for ep in range(epochs):
         for b in make_batches(y, cfg.bs, cfg.balanced, rng):
             bt = torch.as_tensor(b, device=dev, dtype=torch.long)
             xb, yb, wb = X_t[bt], y_t[bt], w_t[bt]
@@ -313,6 +323,15 @@ def train_epochs(model, opt, crc, X_t, y: np.ndarray, w: np.ndarray, epochs: int
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
+            if label:
+                loss_sum += loss.detach()
+                n_steps += 1
+        if label and ((ep + 1) % log_every == 0 or ep + 1 == epochs):
+            el = time.time() - t0
+            eta = el / (ep + 1) * (epochs - ep - 1)
+            print(f"    {label}: epoch {ep + 1}/{epochs} loss={(loss_sum / max(n_steps, 1)).item():.4f} "
+                  f"elapsed {el:.0f}s, ~{eta:.0f}s left", flush=True)
+            loss_sum, n_steps = torch.zeros((), device=dev), 0  # next print = mean loss since this one
 
 
 def embed(model, X, device, bs: int = 16384) -> dict:
@@ -360,13 +379,30 @@ class DensityHead:
       [compress(med_en - logp_en(z)), compress(med_de - logp_de(u)), cos(z, mu_en), cos(u, mu_de), log rec]
     The Gaussian mixture is fit on trusted normals (seed + conformally accepted normals);
     the number of prototypes K is selected once by BIC; the logistic fusion is fit on a held-out
-    labeled split the network never trains on, so it learns the class prior and the branch weighting."""
+    labeled split the network never trains on, so it learns the class prior and the branch weighting.
+
+    class_scores() (used only by the conformal triage when Config.score == 'density', never by the
+    alarm): a second mixture per branch is fit on trusted attacks (seed attacks + accepted attacks);
+      a_0(x) = mean over branches of the robust-standardised normal-density NLL
+      a_1(x) = the same for the attack density.
+    The attack density deliberately stays out of the logistic fusion: it would pull the alarm further
+    toward the attack families already seen."""
 
     def __init__(self, cfg: Config, seed: int):
         self.cfg = cfg
         self.seed = seed
         self.k, self.gmm, self.mu, self.med = {}, {}, {}, {}
+        self.nll_loc, self.nll_scale = {}, {}
+        self.has_attack = False
         self.use_rec = False
+
+    def _fit_nll_stats(self, key: str, Z: np.ndarray) -> None:
+        """Median / IQR of the NLL on the data the mixture was fit on, so both branches (32-d and
+        121/196-d) contribute on the same scale. A fixed monotone map per class: validity unaffected."""
+        sub = Z[: min(len(Z), 20000)].astype(np.float64)
+        nll = -self.gmm[key].score_samples(sub)
+        q25, q50, q75 = np.percentile(nll, [25, 50, 75])
+        self.nll_loc[key], self.nll_scale[key] = float(q50), float(max(q75 - q25, 1e-6))
 
     def _fit_gmm(self, b: str, Z: np.ndarray) -> None:
         rs = np.random.RandomState(self.seed)
@@ -391,7 +427,8 @@ class DensityHead:
                                 means_init=self.gmm[b].means_).fit(Z)
             self.gmm[b] = g
 
-    def fit(self, emb_normal: dict, emb_fus: dict, y_fus: np.ndarray) -> "DensityHead":
+    def fit(self, emb_normal: dict, emb_fus: dict, y_fus: np.ndarray,
+            emb_attack: dict | None = None) -> "DensityHead":
         for b in ("en", "de"):
             Z = emb_normal[b]
             self._fit_gmm(b, Z)
@@ -399,6 +436,12 @@ class DensityHead:
             self.mu[b] = m / (np.linalg.norm(m) + 1e-12)
             sub = Z[: min(len(Z), 20000)].astype(np.float64)
             self.med[b] = float(np.median(self.gmm[b].score_samples(sub)))
+            self._fit_nll_stats(b, Z)
+        self.has_attack = emb_attack is not None and len(emb_attack["en"]) >= 10
+        if self.has_attack:
+            for b in ("en", "de"):
+                self._fit_gmm(b + "_att", emb_attack[b])
+                self._fit_nll_stats(b + "_att", emb_attack[b])
         self.use_rec = emb_fus["rec"] is not None
         Fm = self.features(emb_fus)
         self.scaler = StandardScaler().fit(Fm)
@@ -419,6 +462,18 @@ class DensityHead:
     def decide(self, emb: dict):
         p = self.clf.predict_proba(self.scaler.transform(self.features(emb)))[:, 1]
         return (p >= 0.5).astype(np.int64), p
+
+    def class_scores(self, emb: dict) -> np.ndarray:
+        """(n, 2) per-class nonconformity: column 0 from the normal density, column 1 from the attack
+        density (larger = conforms less to that class)."""
+        if not self.has_attack:
+            raise RuntimeError("class_scores needs an attack density: pass emb_attack to fit()")
+        cols = []
+        for suffix in ("", "_att"):
+            z = [(-self.gmm[b + suffix].score_samples(emb[b].astype(np.float64)) - self.nll_loc[b + suffix])
+                 / self.nll_scale[b + suffix] for b in ("en", "de")]
+            cols.append(np.mean(z, axis=0))
+        return np.stack(cols, axis=1)
 
 
 def _gauss_pdf(x, mu, sigma):
@@ -493,7 +548,12 @@ class DriftMonitor:
             oof[te] = clf.predict_proba(X[te])[:, 1]
         return float(roc_auc_score(y, oof))
 
-    def ratio(self, ref: np.ndarray, tgt: np.ndarray):
+    def ratio(self, ref: np.ndarray, tgt: np.ndarray, query: np.ndarray | None = None):
+        """Fit ref vs tgt, return (w(ref), w(query)); query defaults to tgt.
+        tgt must be a sample of the CURRENT target distribution (the newest chunk). Fitting it on the
+        whole re-labeled pool instead makes the target look like the old stream, so the weights stay
+        ~1 and weighted conformal never reacts to drift (the bug seen in the first P2 runs).
+        query is what gets weighted: with re-labeling, every pool sample being re-triaged."""
         tgt_fit = self._sub(tgt)
         X = np.vstack([ref, tgt_fit]).astype(np.float64)
         y = np.r_[np.zeros(len(ref)), np.ones(len(tgt_fit))]
@@ -505,7 +565,7 @@ class DriftMonitor:
             r = p / np.clip(1 - p, 1e-12, None) * k
             return np.clip(r, 1.0 / self.cfg.w_clip, self.cfg.w_clip)
 
-        return w(ref), w(tgt)
+        return w(ref), w(tgt if query is None else query)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -515,9 +575,27 @@ class DriftMonitor:
 ACCEPT, QUARANTINE, REVIEW = 0, 1, 2
 
 
+def posterior_scores(p_attack: np.ndarray) -> np.ndarray:
+    """Per-class nonconformity from a binary posterior: column c = -log p(c|x)."""
+    p = np.clip(np.asarray(p_attack, dtype=np.float64), 1e-12, 1 - 1e-12)
+    return np.stack([-np.log(1 - p), -np.log(p)], axis=1)
+
+
+def _as_scores(s: np.ndarray) -> np.ndarray:
+    """A 1-D array is a posterior p(attack|x); a 2-D (n, 2) array is already per-class scores."""
+    s = np.asarray(s, dtype=np.float64)
+    return posterior_scores(s) if s.ndim == 1 else s
+
+
 class ConformalTriage:
-    """Nonconformity a_c(x) = -log p(c|x) from the fused posterior. Class-conditional (Mondrian)
-    p-values on a held-out calibration split, optionally weighted for covariate shift:
+    """Class-conditional (Mondrian) conformal triage on per-class nonconformity scores a_c(x).
+    Two kinds of score are supported (Config.score):
+      posterior: a_c(x) = -log p(c|x) from the fused posterior. One number decides both classes, so
+                 'neither class' and 'both classes' are just the middle band of that number.
+      density:   a_0(x) from the normal-class density, a_1(x) from the attack-class density
+                 (DensityHead.class_scores). Each class is calibrated on its own score, so the p-values
+                 stay valid, and an empty set now means far from BOTH classes, i.e. novel.
+    P-values on a held-out calibration split, optionally weighted for covariate shift:
         pi_x(c) = [ sum_{i: y_i=c} w_i 1(a_i >= a_c(x)) + w(x) ] / [ sum_{i: y_i=c} w_i + w(x) ].
     pi_x(c) is the possibility (membership) of label c. Gamma(x) = {c : pi_x(c) > eps}.
       |Gamma| = 1 -> ACCEPT with that label   (P[true label excluded | y=c] <= eps per class)
@@ -529,10 +607,12 @@ class ConformalTriage:
     def __init__(self, eps: float):
         self.eps = eps
 
-    def calibrate(self, p_cal: np.ndarray, y_cal: np.ndarray) -> "ConformalTriage":
-        p_cal = np.clip(p_cal, 1e-12, 1 - 1e-12)
+    def calibrate(self, s_cal: np.ndarray, y_cal: np.ndarray) -> "ConformalTriage":
+        """s_cal: posterior p(attack|x) (n,) or per-class scores (n, 2). Each calibration point keeps
+        only the score of its own class."""
+        A = _as_scores(s_cal)
         self.y_cal = y_cal
-        self.a_cal = np.where(y_cal == 1, -np.log(p_cal), -np.log(1 - p_cal))
+        self.a_cal = A[np.arange(len(y_cal)), y_cal]
         return self
 
     def _pval(self, a_test, a_cal, w_cal, w_test):
@@ -542,9 +622,10 @@ class ConformalTriage:
         j = np.searchsorted(a_s, a_test, side="left")   # first index with a_s >= a_test
         return (tail[j] + w_test) / (w_s.sum() + w_test)
 
-    def pvalues(self, p_attack: np.ndarray, w_test=None, w_cal=None):
-        p_attack = np.clip(p_attack, 1e-12, 1 - 1e-12)
-        n = len(p_attack)
+    def pvalues(self, s_test: np.ndarray, w_test=None, w_cal=None):
+        """s_test: same kind as passed to calibrate (posterior (n,) or per-class scores (n, 2))."""
+        A = _as_scores(s_test)
+        n = len(A)
         w_test = np.ones(n) if w_test is None else w_test
         w_cal = np.ones(len(self.a_cal)) if w_cal is None else w_cal
         pv = []
@@ -552,7 +633,7 @@ class ConformalTriage:
             m = self.y_cal == c
             wc = w_cal[m]
             ess = wc.sum() ** 2 / max((wc ** 2).sum(), 1e-12)
-            a_test = -np.log(p_attack) if c == 1 else -np.log(1 - p_attack)
+            a_test = A[:, c]
             if ess < 1.0 / self.eps - 1.0:
                 pv.append(np.ones(n))
             else:
@@ -569,6 +650,22 @@ class ConformalTriage:
         weight = np.clip(1.0 - p_other / self.eps, 0.0, 1.0)  # conformal margin in (0, 1]
         weight[status != ACCEPT] = 0.0
         return status, label, weight
+
+    def admission(self, p0: np.ndarray, p1: np.ndarray, admit_review: bool):
+        """What enters training: (admit mask, label, weight).
+        Always: ACCEPT samples with their single label and margin weight (decide()).
+        admit_review: REVIEW samples too, labeled attack. They have pi(normal) <= eps, so a normal sample
+        is admitted as attack with probability <= eps: the per-class guarantee still holds. Weight is
+        the margin against normal, 1 - pi(normal)/eps. Without this, novel attacks (which land in REVIEW)
+        never reach training and the online loop cannot learn them."""
+        status, label, weight = self.decide(p0, p1)
+        admit = status == ACCEPT
+        if admit_review:
+            rv = status == REVIEW
+            admit = admit | rv
+            label = np.where(rv, 1, label)
+            weight = np.where(rv, np.clip(1.0 - p0 / self.eps, 0.0, 1.0), weight)
+        return status, admit, label, weight
 
 
 # ----------------------------------------------------------------------------------------------
@@ -679,11 +776,19 @@ def ece_score(p: np.ndarray, y: np.ndarray, bins: int = 15) -> float:
     return float(e)
 
 
-def detection_metrics(y, pred, p, fam=None) -> dict:
+def detection_metrics(y, pred, p, fam=None, s_normal=None) -> dict:
+    """Threshold metrics of the alarm (pred) plus threshold-free ranking quality:
+    auroc/auprc of the fused posterior p, and of the normal-class nonconformity s_normal if given
+    (the one-class score), so representation quality is separated from where the threshold sits."""
     out = dict(acc=accuracy_score(y, pred), pre=precision_score(y, pred, zero_division=0),
                rec=recall_score(y, pred, zero_division=0), f1=f1_score(y, pred, zero_division=0),
                macro_f1=f1_score(y, pred, average="macro", zero_division=0), ece=ece_score(p, y),
                fpr=float(((pred == 1) & (y == 0)).sum() / max((y == 0).sum(), 1)), n=int(len(y)))
+    if len(np.unique(y)) == 2:
+        out["auroc"], out["auprc"] = roc_auc_score(y, p), average_precision_score(y, p)
+        if s_normal is not None:
+            out["auroc_normal_score"] = roc_auc_score(y, s_normal)
+            out["auprc_normal_score"] = average_precision_score(y, s_normal)
     if fam is not None:
         for f in sorted(set(fam)):
             if f in ("normal", "attack"):
@@ -744,7 +849,9 @@ def run_seed(cfg: Config, D: dict, seed: int, device, out: Path) -> dict:
     opt = torch.optim.SGD(model.parameters(), lr=cfg.lr)
     crc = WeightedCRC(cfg.tau, faithful=cfg.faithful_crc)
     t_train = time.time()
-    train_epochs(model, opt, crc, X_lab_t, y_lab, np.ones(len(y_lab)), cfg.epoch0, cfg, rng)
+    print(f"  initial training on the labeled seed: {len(y_lab)} samples, {cfg.epoch0} epochs", flush=True)
+    train_epochs(model, opt, crc, X_lab_t, y_lab, np.ones(len(y_lab)), cfg.epoch0, cfg, rng,
+                 label="initial training")
     time_train = time.time() - t_train
     time_trust = 0.0
 
@@ -759,17 +866,42 @@ def run_seed(cfg: Config, D: dict, seed: int, device, out: Path) -> dict:
     train_lab = np.zeros(M, np.int64)
     acc_w = np.zeros(M)
     status_at_arrival = np.full(M, -1, np.int64)
+    det_S = np.full((M, 2), np.nan)   # per-class nonconformity at arrival (for P2 triage reporting)
     state = dict(cal_en=None)
+
+    def scores(emb: dict) -> np.ndarray:
+        """Conformal nonconformity input: per-class density scores (n, 2) or the posterior (n,)."""
+        return head.class_scores(emb) if cfg.score == "density" else head.decide(emb)[1]
+
+    def alarm(pred: np.ndarray, S: np.ndarray) -> np.ndarray:
+        """Alarm rule. posterior: fused posterior >= 0.5 (pred as given).
+        conformal: posterior OR normal class excluded (pi(normal) <= eps).
+        oneclass:  normal class excluded only. pi(normal) is computed against held-out normals, so the
+                   false-alarm rate is <= eps under exchangeability, and the supervised fusion (whose
+                   threshold is set by DoS/Probe) is out of the alarm."""
+        if cfg.alarm == "posterior" or triage is None:
+            return pred
+        p0, _ = triage.pvalues(S)
+        excluded = p0 <= cfg.eps
+        return np.where(excluded, 1, pred) if cfg.alarm == "conformal" else excluded.astype(np.int64)
 
     def refit(seen: int) -> None:
         emb_lab = embed(model, X_lab_t, device)
         if cfg.head == "density":
             nrm = subset_emb(emb_lab, y_lab == 0)
-            sel = np.flatnonzero(acc_mask[:seen] & (train_lab[:seen] == 0))
+            # normal_fit == "seed": never widen the normal density with self-labeled samples, so attacks
+            # wrongly accepted as normal cannot pull it toward themselves (feedback loop under drift)
+            sel = np.flatnonzero(acc_mask[:seen] & (train_lab[:seen] == 0)) if cfg.normal_fit == "accepted"                 else np.array([], dtype=np.int64)
             if len(sel):
                 nrm = concat_emb(nrm, embed(model, X_str_t[torch.as_tensor(sel, device=device)], device))
+            att = None
+            if cfg.score == "density":  # trusted attacks = seed attacks + currently accepted attacks
+                att = subset_emb(emb_lab, y_lab == 1)
+                sel_a = np.flatnonzero(acc_mask[:seen] & (train_lab[:seen] == 1))
+                if len(sel_a):
+                    att = concat_emb(att, embed(model, X_str_t[torch.as_tensor(sel_a, device=device)], device))
             emb_fus = embed(model, Xtr[fus_idx], device)
-            head.fit(nrm, emb_fus, ytr[fus_idx])
+            head.fit(nrm, emb_fus, ytr[fus_idx], emb_attack=att)
         else:
             emb_pool, y_pool = emb_lab, y_lab
             if seen:
@@ -778,7 +910,7 @@ def run_seed(cfg: Config, D: dict, seed: int, device, out: Path) -> dict:
             head.fit(subset_emb(emb_lab, y_lab == 0), emb_pool, y_pool)
         if triage is not None:
             emb_cal = embed(model, Xtr[cal_idx], device)
-            triage.calibrate(head.decide(emb_cal)[1], ytr[cal_idx])
+            triage.calibrate(scores(emb_cal), ytr[cal_idx])
             state["cal_en"] = emb_cal["en"]
 
     t0 = time.time()
@@ -796,9 +928,9 @@ def run_seed(cfg: Config, D: dict, seed: int, device, out: Path) -> dict:
         idx_c = torch.arange(a, b, device=device)
         emb_c = embed(model, X_str_t[idx_c], device)
         pred_c, p_c = head.decide(emb_c)
-        if cfg.alarm == "conformal" and triage is not None:
-            p0c, _ = triage.pvalues(p_c)
-            pred_c = np.where(p0c <= cfg.eps, 1, pred_c)
+        if triage is not None:
+            det_S[a:b] = _as_scores(scores(emb_c))
+            pred_c = alarm(pred_c, det_S[a:b])
         det_pred[a:b], det_p[a:b] = pred_c, p_c
         row = dict(chunk=t, start=a, end=b, test_part=bool(s_is_test[a:b].any()),
                    chunk_acc=float((pred_c == sy[a:b]).mean()))
@@ -816,16 +948,18 @@ def run_seed(cfg: Config, D: dict, seed: int, device, out: Path) -> dict:
             if cfg.relabel:
                 q_lo = 0
                 emb_q = embed(model, X_str_t[:b], device)
-                p_q = head.decide(emb_q)[1]
             else:
-                q_lo, emb_q, p_q = a, emb_c, p_c
+                q_lo, emb_q = a, emb_c
+            s_q = scores(emb_q)
             w_cal = w_q = None
             if cfg.weighted:
-                w_cal, w_q = monitor.ratio(state["cal_en"], emb_q["en"])
+                # target distribution = the newest chunk; weights are applied to every re-triaged sample
+                w_cal, w_q = monitor.ratio(state["cal_en"], emb_c["en"], query=emb_q["en"])
                 row["w_cal_ess"] = float(w_cal.sum() ** 2 / (w_cal ** 2).sum())
-            p0, p1 = triage.pvalues(p_q, w_q, w_cal)
-            st, lab, wt = triage.decide(p0, p1)
-            acc_mask[q_lo:b] = st == ACCEPT
+                row["w_chunk_mean"] = float(w_q[a - q_lo:].mean())
+            p0, p1 = triage.pvalues(s_q, w_q, w_cal)
+            st, adm, lab, wt = triage.admission(p0, p1, cfg.admit_review)
+            acc_mask[q_lo:b] = adm
             train_lab[q_lo:b] = lab
             acc_w[q_lo:b] = wt
             st_c = st[a - q_lo:]
@@ -876,30 +1010,44 @@ def run_seed(cfg: Config, D: dict, seed: int, device, out: Path) -> dict:
     if cfg.protocol == "p1":
         emb_te = embed(model, Xte, device)
         pred, p = head.decide(emb_te)
-        if cfg.alarm == "conformal" and triage is not None:
-            p0t, _ = triage.pvalues(p)
-            pred = np.where(p0t <= cfg.eps, 1, pred)
-        res["test"] = detection_metrics(yte, pred, p, D["fte"] if cfg.dataset == "nsl" else None)
-        eval_X, eval_y, eval_p = Xte, yte, p
+        eval_S = _as_scores(scores(emb_te)) if triage is not None else None
+        if triage is not None:
+            pred = alarm(pred, eval_S)
+        res["test"] = detection_metrics(yte, pred, p, D["fte"] if cfg.dataset == "nsl" else None,
+                                        s_normal=eval_S[:, 0] if cfg.score == "density" else None)
+        eval_X, eval_y, eval_p, eval_fam = Xte, yte, p, D["fte"]
+        eval_status = None
     else:
         m = s_is_test & (det_pred >= 0)
         if m.any():
             res["test_prequential"] = detection_metrics(sy[m], det_pred[m], det_p[m],
-                                                        sfam[m] if cfg.dataset == "nsl" else None)
+                                                        sfam[m] if cfg.dataset == "nsl" else None,
+                                                        s_normal=det_S[m, 0] if cfg.score == "density" else None)
         else:  # e.g. a --max_chunks smoke test that never reaches the test part of the stream
             print("  (P2: no test-part chunk was processed; prequential metrics skipped)")
-        eval_X, eval_y, eval_p = sX[m], sy[m], det_p[m]
+        eval_X, eval_y, eval_p, eval_fam = sX[m], sy[m], det_p[m], sfam[m]
+        eval_S = det_S[m]
+        # what the gate actually decided when each sample arrived (weighted, current model at the time)
+        eval_status = status_at_arrival[m] if (status_at_arrival[m] >= 0).all() else None
 
     # triage on the evaluation set: is the REVIEW queue enriched for attacks / zero-days?
     if triage is not None and len(eval_y):
-        e0, e1 = triage.pvalues(eval_p)
-        st, _, _ = triage.decide(e0, e1)
+        if eval_status is not None:
+            st = eval_status
+        else:
+            e0, e1 = triage.pvalues(eval_S)
+            st, _, _ = triage.decide(e0, e1)
+        rv = st == REVIEW
         res["eval_triage"] = dict(accept=float((st == ACCEPT).mean()),
                                   quarantine=float((st == QUARANTINE).mean()),
-                                  review=float((st == REVIEW).mean()),
+                                  review=float(rv.mean()),
                                   attack_rate_overall=float(eval_y.mean()),
-                                  attack_rate_in_review=float(eval_y[st == REVIEW].mean())
-                                  if (st == REVIEW).any() else float("nan"))
+                                  attack_rate_in_review=float(eval_y[rv].mean()) if rv.any() else float("nan"))
+        if cfg.dataset == "nsl" and rv.any():  # which families land in REVIEW (novelty check, H6)
+            fams, cnt = np.unique(eval_fam[rv], return_counts=True)
+            res["eval_triage"]["review_family_share"] = {str(f): float(c / rv.sum()) for f, c in zip(fams, cnt)}
+            res["eval_triage"]["review_rate_by_family"] = {
+                str(f): float(rv[eval_fam == f].mean()) for f in np.unique(eval_fam)}
 
         # S6: Integrated Gradients for REVIEW samples (analyst report, off the learning path)
         if cfg.xai and cfg.head == "density" and (st == REVIEW).any():
@@ -936,7 +1084,15 @@ def build_config(argv=None) -> Config:
     ap.add_argument("--preproc", choices=["seed_log", "perfile"])
     ap.add_argument("--head", choices=["density", "gauss2"])
     ap.add_argument("--gate", choices=["conformal", "all", "flip"])
-    ap.add_argument("--alarm", choices=["posterior", "conformal"])
+    ap.add_argument("--alarm", choices=["posterior", "conformal", "oneclass"],
+                    help="posterior: fused posterior >= 0.5 | conformal: posterior OR normal class excluded | "
+                         "oneclass: normal class excluded only (threshold from held-out normals, no fusion)")
+    ap.add_argument("--admit_review", action="store_true", help="train on REVIEW samples as attacks")
+    ap.add_argument("--no_admit_review", action="store_true")
+    ap.add_argument("--normal_fit", choices=["accepted", "seed"],
+                    help="fit the normal density on seed + accepted normals (default) or on seed normals only")
+    ap.add_argument("--score", choices=["density", "posterior"],
+                    help="conformal nonconformity: per-class densities (needs --head density) or the posterior")
     ap.add_argument("--no_relabel", action="store_true")
     ap.add_argument("--no_recon", action="store_true")
     ap.add_argument("--no_weighted", action="store_true")
@@ -969,7 +1125,7 @@ def build_config(argv=None) -> Config:
         setattr(cfg, k, v)
     for k, v in PRESETS[a.preset].items():
         setattr(cfg, k, v)
-    for k in ("preproc", "head", "gate", "alarm", "epoch0", "epoch1", "interval"):
+    for k in ("preproc", "head", "gate", "alarm", "score", "normal_fit", "epoch0", "epoch1", "interval"):
         if getattr(a, k) is not None:
             setattr(cfg, k, getattr(a, k))
     for k in ("relabel", "recon", "weighted", "balanced"):
@@ -985,11 +1141,24 @@ def build_config(argv=None) -> Config:
         cfg.weighted = False
     if a.no_balanced:
         cfg.balanced = False
+    if a.admit_review:
+        cfg.admit_review = True
+    if a.no_admit_review:
+        cfg.admit_review = False
     if a.faithful_crc:
         cfg.faithful_crc = True
     if cfg.gate != "conformal":
         cfg.relabel = False
         cfg.weighted = False
+        cfg.admit_review = False
+    if cfg.score == "density" and cfg.head != "density":
+        if a.score == "density":
+            raise SystemExit("--score density needs --head density (the class densities live in that head)")
+        cfg.score = "posterior"
+    if cfg.alarm == "oneclass" and cfg.score != "density":
+        if a.alarm == "oneclass":
+            raise SystemExit("--alarm oneclass needs --score density (it thresholds the normal-density score)")
+        cfg.alarm = "conformal"  # preset default without a density head: posterior OR normal excluded
     return cfg
 
 
@@ -1010,11 +1179,15 @@ def run_tag(cfg: Config) -> str:
     tag = f"{cfg.dataset}_{cfg.protocol}_{cfg.preset}_{cfg.preproc}_{cfg.head}_{cfg.gate}"
     flags = [name for name, on in (("relabel", cfg.relabel), ("recon", cfg.recon),
                                    ("balanced", cfg.balanced), ("weighted", cfg.weighted),
-                                   ("crcfix", not cfg.faithful_crc)) if on]
+                                   ("crcfix", not cfg.faithful_crc), ("admitreview", cfg.admit_review)) if on]
     if flags:
         tag += "_" + "-".join(flags)
     if cfg.alarm != "posterior":
         tag += f"_alarm-{cfg.alarm}"
+    if cfg.score != "posterior" and (cfg.gate == "conformal" or cfg.alarm != "posterior"):
+        tag += f"_score-{cfg.score}"
+    if cfg.normal_fit != "accepted" and cfg.head == "density":
+        tag += f"_normalfit-{cfg.normal_fit}"
     dflt = DATASET_DEFAULTS[cfg.dataset]
     if (cfg.epoch0, cfg.epoch1, cfg.interval) != (dflt["epoch0"], dflt["epoch1"], dflt["interval"]):
         tag += f"_e{cfg.epoch0}-{cfg.epoch1}-i{cfg.interval}"
